@@ -1,0 +1,232 @@
+r"""Checkout saga: confirm reservation -> charge payment -> allocate nodes -> confirm order.
+
+Persisted state (orders.state) and what each failure undoes:
+
+    PAYMENT_PENDING --charged--> PAID --allocate+confirm (one tx)--> CONFIRMED
+          |  \--declined--> PAYMENT_DECLINED   (undo: release reservation)
+          \--timeout-----> PAYMENT_UNKNOWN     (undo nothing yet: stock stays held)
+
+Every transition is a compare-and-set on (state, lease_owner), so a step can never be applied twice,
+and a replica that lost its lease cannot act. Allocation and confirmation share one transaction,
+so there is no "allocated but not confirmed" state to compensate.
+"""
+import uuid
+
+import asyncpg
+
+from . import allocation, idempotency, reservations
+from .errors import NotFound, ReservationNotActive
+from .payment import CHARGED, DECLINED
+
+TERMINAL = {"CONFIRMED", "PAYMENT_DECLINED", "PAYMENT_FAILED", "FAILED"}
+HTTP_STATUS = {
+    "CONFIRMED": 201,
+    "PAYMENT_DECLINED": 402,
+    "PAYMENT_FAILED": 402,
+    "FAILED": 409,
+    "PAYMENT_UNKNOWN": 202,
+    "PAYMENT_PENDING": 202,
+    "PAID": 202,
+}
+
+
+class Saga:
+    def __init__(self, pool: asyncpg.Pool, payments, replica_id: str, lease_s: int, budget: int):
+        self.pool = pool
+        self.payments = payments
+        self.me = replica_id
+        self.lease_s = lease_s
+        self.budget = budget
+
+    async def checkout(self, key: str | None, payload: dict, wait_s: float = 30.0) -> idempotency.Result:
+        """POST /checkout: idempotent start, then drive the saga in-request."""
+        first = await idempotency.execute(self.pool, "checkout", key, payload,
+                                          lambda conn: self.start(conn, payload), wait_s)
+        if first.pending_order_id is None:
+            return first  # a replay, or a failure before the saga started (409/410)
+        result = await self.drive(first.pending_order_id, fresh=True)
+        if result is None:  # lost the lease mid-way; whoever owns it now will write the answer
+            result = await idempotency.wait_for(self.pool, "checkout", key, idempotency.request_hash(payload), wait_s)
+        return result
+
+    # ---- step 0: confirm reservation and persist the saga (runs inside the idempotency transaction)
+
+    async def start(self, conn: asyncpg.Connection, body: dict) -> idempotency.Result:
+        ship = body.get("ship_to") or {"x": 0.0, "y": 0.0}
+        if body.get("reservation_id"):
+            rid = uuid.UUID(body["reservation_id"])
+            ok = await conn.fetchval(
+                """UPDATE reservations SET status = 'CHECKED_OUT'
+                   WHERE id = $1 AND status = 'ACTIVE' AND expires_at > now() RETURNING 1""",
+                rid,
+            )
+            if not ok:
+                status = await conn.fetchval("SELECT status FROM reservations WHERE id = $1", rid)
+                if status is None:
+                    raise NotFound("reservation not found")
+                raise ReservationNotActive(f"reservation is {status}", reservation_status=status)
+        else:
+            # Checkout without a prior reservation: reserve and check out in one step.
+            norm = reservations.normalise_lines(body["lines"])
+            await reservations.hold(conn, norm)
+            rid = uuid.uuid4()
+            await conn.execute(
+                "INSERT INTO reservations (id, status, expires_at) VALUES ($1, 'CHECKED_OUT', now())", rid
+            )
+            await conn.executemany(
+                "INSERT INTO reservation_lines (reservation_id, sku, qty) VALUES ($1, $2, $3)",
+                [(rid, s, q) for s, q in norm],
+            )
+        amount = await conn.fetchval(
+            """SELECT sum(l.qty * s.price)::bigint FROM reservation_lines l JOIN sku_stock s USING (sku)
+               WHERE l.reservation_id = $1""",
+            rid,
+        )
+        oid = uuid.uuid4()
+        await conn.execute(
+            """INSERT INTO orders (id, reservation_id, state, payment_key, amount, ship_x, ship_y,
+                                   lease_owner, lease_until)
+               VALUES ($1, $2, 'PAYMENT_PENDING', $3, $4, $5, $6, $7, now() + make_interval(secs => $8))""",
+            oid, rid, str(oid), amount, float(ship["x"]), float(ship["y"]), self.me, float(self.lease_s),
+        )
+        await self._log(conn, oid, None, "PAYMENT_PENDING")
+        return idempotency.Result(202, {}, pending_order_id=oid)
+
+    # ---- the driver: run steps until the order is terminal or must wait
+
+    async def drive(self, oid: uuid.UUID, fresh: bool = False) -> idempotency.Result | None:
+        """Advance the saga. `fresh` = we are the request that just created it, so no charge has been
+        attempted yet. Returns the response to send, or None if another replica owns the saga."""
+        for _ in range(10):
+            o = await self._load(oid)
+            state = o["state"]
+            if state in TERMINAL or state == "PAYMENT_UNKNOWN":
+                return await self._result(oid)
+            if o["lease_owner"] != self.me:
+                return None
+            if state == "PAYMENT_PENDING":
+                outcome = await self.payments.charge(o["payment_key"], o["amount"]) if fresh else None
+                fresh = False
+                if outcome == CHARGED:
+                    await self._cas(oid, state, "PAID")
+                elif outcome == DECLINED:
+                    await self._finish_failed(oid, state, "PAYMENT_DECLINED", "payment declined")
+                else:
+                    await self._mark_unknown(oid, state)
+            elif state == "PAID":
+                await self._allocate_and_confirm(oid)
+        return await self._result(oid)
+
+    # ---- steps
+
+    async def _mark_unknown(self, oid, frm):
+        async with self.pool.acquire() as conn, conn.transaction():
+            if await self._cas(oid, frm, "PAYMENT_UNKNOWN", conn=conn, release_lease=True,
+                               detail="payment outcome unknown; stock stays held"):
+                await idempotency.complete(conn, oid, 202, await self._view(conn, oid))
+
+    async def _finish_failed(self, oid, frm, to, reason):
+        """Terminal failure: undo exactly what was done (the hold), in the same transaction."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            if not await self._cas(oid, frm, to, conn=conn, release_lease=True, detail=reason, failure=reason):
+                return
+            rid = await conn.fetchval("SELECT reservation_id FROM orders WHERE id = $1", oid)
+            await reservations.release(conn, rid, "CHECKED_OUT", "RELEASED")
+            await idempotency.complete(conn, oid, HTTP_STATUS[to], await self._view(conn, oid))
+
+    async def _allocate_and_confirm(self, oid):
+        async with self.pool.acquire() as conn, conn.transaction():
+            o = await conn.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", oid)
+            if o["state"] != "PAID" or o["lease_owner"] != self.me:
+                return
+            rid = o["reservation_id"]
+            lines = await reservations.lines_of(conn, rid)
+            skus = [s for s, _ in lines]
+            await conn.execute(
+                "UPDATE reservations SET status = 'CONSUMED' WHERE id = $1 AND status = 'CHECKED_OUT'", rid
+            )
+            # Row locks on just these SKUs' node rows (sorted => no deadlocks), never the whole table.
+            rows = await conn.fetch(
+                """SELECT ns.sku, ns.node_id, ns.on_hand - ns.safety_stock - ns.allocated AS free, n.x, n.y
+                   FROM node_stock ns JOIN nodes n ON n.id = ns.node_id
+                   WHERE ns.sku = ANY($1) ORDER BY ns.sku, ns.node_id
+                   FOR UPDATE OF ns""",
+                skus,
+            )
+            avail = {(r["sku"], r["node_id"]): r["free"] for r in rows if r["free"] > 0}
+            node_xy = {r["node_id"]: (r["x"], r["y"]) for r in rows}
+            plan = allocation.solve(lines, node_xy, avail, (o["ship_x"], o["ship_y"]), self.budget)
+            for sku, node, qty in sorted(plan.assignments):
+                await conn.execute(
+                    "UPDATE node_stock SET allocated = allocated + $3 WHERE sku = $1 AND node_id = $2",
+                    sku, node, qty,
+                )
+                await conn.execute(
+                    "INSERT INTO order_allocations (order_id, sku, node_id, qty) VALUES ($1, $2, $3, $4)",
+                    oid, sku, node, qty,
+                )
+            for sku, qty in lines:
+                await conn.execute(
+                    "UPDATE sku_stock SET reserved = reserved - $2, sold = sold + $2 WHERE sku = $1", sku, qty
+                )
+            await self._cas(oid, "PAID", "CONFIRMED", conn=conn, release_lease=True,
+                            explanation=plan.as_dict(), detail=f"{plan.shipments} shipment(s)")
+            await idempotency.complete(conn, oid, 201, await self._view(conn, oid))
+
+    # ---- helpers
+
+    async def _cas(self, oid, frm, to, conn=None, release_lease=False, detail=None, failure=None,
+                   explanation=None) -> bool:
+        if conn is None:
+            async with self.pool.acquire() as c, c.transaction():
+                return await self._cas(oid, frm, to, c, release_lease, detail, failure, explanation)
+        ok = await conn.fetchval(
+            """UPDATE orders SET state = $3, updated_at = now(),
+                      lease_owner = CASE WHEN $5 THEN NULL ELSE lease_owner END,
+                      lease_until = CASE WHEN $5 THEN now() ELSE now() + make_interval(secs => $6) END,
+                      failure = COALESCE($7, failure),
+                      explanation = COALESCE($8, explanation)
+               WHERE id = $1 AND state = $2 AND lease_owner = $4
+               RETURNING 1""",
+            oid, frm, to, self.me, release_lease, float(self.lease_s), failure, explanation,
+        )
+        if ok:
+            await self._log(conn, oid, frm, to, detail)
+        return bool(ok)
+
+    async def _log(self, conn, oid, frm, to, detail=None):
+        await conn.execute(
+            "INSERT INTO saga_log (order_id, from_state, to_state, replica, detail) VALUES ($1, $2, $3, $4, $5)",
+            oid, frm, to, self.me, detail,
+        )
+
+    async def _load(self, oid):
+        async with self.pool.acquire() as conn:
+            return await conn.fetchrow("SELECT * FROM orders WHERE id = $1", oid)
+
+    async def _result(self, oid) -> idempotency.Result:
+        async with self.pool.acquire() as conn:
+            view = await self._view(conn, oid)
+        return idempotency.Result(HTTP_STATUS[view["status"]], view)
+
+    @staticmethod
+    async def _view(conn, oid) -> dict:
+        o = await conn.fetchrow("SELECT * FROM orders WHERE id = $1", oid)
+        if o is None:
+            raise NotFound("order not found")
+        allocs = await conn.fetch(
+            "SELECT sku, node_id, qty FROM order_allocations WHERE order_id = $1 ORDER BY sku, node_id", oid
+        )
+        return {
+            "order_id": str(o["id"]),
+            "reservation_id": str(o["reservation_id"]),
+            "status": o["state"],
+            "amount": o["amount"],
+            "allocations": [dict(a) for a in allocs],
+            "shipments": len({a["node_id"] for a in allocs}),
+            "failure": o["failure"],
+        }
+
+    async def view(self, oid) -> dict:
+        async with self.pool.acquire() as conn:
+            return await self._view(conn, oid)

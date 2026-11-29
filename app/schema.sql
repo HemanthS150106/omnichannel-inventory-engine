@@ -60,3 +60,46 @@ CREATE TABLE IF NOT EXISTS reservation_lines (
     qty             INT NOT NULL CHECK (qty > 0),
     PRIMARY KEY (reservation_id, sku)
 );
+
+-- The saga's persisted state. Everything needed to resume after kill -9 lives in this row.
+CREATE TABLE IF NOT EXISTS orders (
+    id               UUID PRIMARY KEY,
+    reservation_id   UUID NOT NULL UNIQUE REFERENCES reservations(id),
+    state            TEXT NOT NULL CHECK (state IN (
+                        'PAYMENT_PENDING', 'PAYMENT_UNKNOWN', 'PAID', 'CONFIRMED',
+                        'PAYMENT_DECLINED', 'PAYMENT_FAILED', 'FAILED')),
+    payment_key      TEXT NOT NULL UNIQUE,        -- provider idempotency key = order id
+    amount           BIGINT NOT NULL,             -- minor units
+    ship_x           DOUBLE PRECISION NOT NULL,
+    ship_y           DOUBLE PRECISION NOT NULL,
+    lease_owner      TEXT,
+    lease_until      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    attempts         INT NOT NULL DEFAULT 0,
+    next_attempt_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    explanation      JSONB,
+    failure          TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS orders_open ON orders (next_attempt_at)
+    WHERE state IN ('PAYMENT_PENDING', 'PAYMENT_UNKNOWN', 'PAID');
+
+CREATE TABLE IF NOT EXISTS order_allocations (
+    order_id  UUID NOT NULL REFERENCES orders(id),
+    sku       TEXT NOT NULL,
+    node_id   TEXT NOT NULL,
+    qty       INT NOT NULL CHECK (qty > 0),
+    PRIMARY KEY (order_id, sku, node_id),
+    FOREIGN KEY (sku, node_id) REFERENCES node_stock(sku, node_id)
+);
+
+-- Append-only audit of every saga transition (who did what, when). Useful when explaining a crash.
+CREATE TABLE IF NOT EXISTS saga_log (
+    id          BIGSERIAL PRIMARY KEY,
+    order_id    UUID NOT NULL,
+    from_state  TEXT,
+    to_state    TEXT NOT NULL,
+    replica     TEXT NOT NULL,
+    detail      TEXT,
+    at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);

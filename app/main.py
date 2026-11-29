@@ -5,11 +5,13 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from . import db, idempotency, reservations, seed
 from .config import settings
 from .errors import ApiError
+from .payment import HttpPaymentClient
+from .saga import Saga
 
 log = logging.getLogger("app")
 
@@ -19,8 +21,25 @@ class Line(BaseModel):
     qty: int = Field(gt=0)
 
 
+class Point(BaseModel):
+    x: float = 0.0
+    y: float = 0.0
+
+
 class ReservationIn(BaseModel):
     lines: list[Line] = Field(min_length=1)
+
+
+class CheckoutIn(BaseModel):
+    reservation_id: uuid.UUID | None = None
+    lines: list[Line] | None = None
+    ship_to: Point = Point()
+
+    @model_validator(mode="after")
+    def one_source(self):
+        if (self.reservation_id is None) == (not self.lines):
+            raise ValueError("give exactly one of reservation_id or lines")
+        return self
 
 
 async def _loop(name: str, interval: float, fn):
@@ -36,19 +55,22 @@ async def _loop(name: str, interval: float, fn):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.pool = await db.create_pool(settings.database_url)
-    await db.migrate(app.state.pool)
+    pool = app.state.pool = await db.create_pool(settings.database_url, size=40)
+    await db.migrate(pool)
+    payments = HttpPaymentClient(settings.payment_url, settings.payment_timeout_s)
+    app.state.saga = Saga(pool, payments, settings.replica_id, settings.saga_lease_s, settings.allocation_budget)
     tasks = []
     if settings.background:
         async def sweep():
-            async with app.state.pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 while await reservations.sweep_expired(conn):
                     pass
         tasks.append(asyncio.create_task(_loop("sweeper", settings.sweep_interval_s, sweep)))
     yield
     for t in tasks:
         t.cancel()
-    await app.state.pool.close()
+    await payments.close()
+    await pool.close()
 
 
 app = FastAPI(title="Inventory reservation & allocation", lifespan=lifespan)
@@ -59,6 +81,10 @@ async def api_error(_: Request, exc: ApiError):
     return JSONResponse(status_code=exc.status, content=exc.body())
 
 
+def _respond(result: idempotency.Result) -> JSONResponse:
+    return JSONResponse(status_code=result.code, content=result.body)
+
+
 @app.get("/health")
 async def health():
     async with app.state.pool.acquire() as conn:
@@ -66,13 +92,9 @@ async def health():
     return {"ok": True, "replica": settings.replica_id}
 
 
-def _respond(result: idempotency.Result) -> JSONResponse:
-    return JSONResponse(status_code=result.code, content=result.body)
-
-
 @app.post("/reservations")
 async def create_reservation(body: ReservationIn, idempotency_key: str | None = Header(None)):
-    payload = body.model_dump()
+    payload = body.model_dump(mode="json")
 
     async def work(conn):
         return idempotency.Result(201, await reservations.create(conn, payload["lines"], settings.reservation_ttl_s))
@@ -85,6 +107,17 @@ async def create_reservation(body: ReservationIn, idempotency_key: str | None = 
 async def get_reservation(rid: uuid.UUID):
     async with app.state.pool.acquire() as conn:
         return await reservations.get(conn, rid)
+
+
+@app.post("/checkout")
+async def checkout(body: CheckoutIn, idempotency_key: str | None = Header(None)):
+    payload = body.model_dump(mode="json")
+    return _respond(await app.state.saga.checkout(idempotency_key, payload, settings.idempotency_wait_s))
+
+
+@app.get("/orders/{oid}")
+async def get_order(oid: uuid.UUID):
+    return await app.state.saga.view(oid)
 
 
 @app.get("/stock/{sku}")
