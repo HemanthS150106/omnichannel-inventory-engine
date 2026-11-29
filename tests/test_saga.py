@@ -93,3 +93,14 @@ async def test_safety_stock_is_never_used(pool):
     assert res.code == 201
     async with pool.acquire() as conn:
         assert await conn.fetchval("SELECT allocated FROM node_stock WHERE sku='A' AND node_id='S7'") <= 1
+
+
+async def test_checkout_uses_one_shipment_and_explains_it(pool):
+    saga = make_saga(pool, FakePayments())
+    body = {"lines": [{"sku": s, "qty": 1} for s in "ABC"], "ship_to": {"x": 0, "y": 0}}
+    res = await saga.checkout("k6", body)
+    assert res.code == 201 and res.body["shipments"] == 1
+    assert {a["node_id"] for a in res.body["allocations"]} == {"W2"}
+    async with pool.acquire() as conn:
+        exp = await conn.fetchval("SELECT explanation FROM orders WHERE id = $1::uuid", res.body["order_id"])
+    assert exp["explanation"]["vs_greedy"]["greedy_shipments"] == 2

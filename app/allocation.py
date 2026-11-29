@@ -58,5 +58,113 @@ def greedy(lines, node_xy, avail, ship_to) -> Plan:
     return Plan(out, shipments, dist, "greedy_nearest")
 
 
+def _assign(lines, nodes, avail, node_xy, ship_to):
+    """Given a node set that covers every line, split each line over it, nearest node first."""
+    order = sorted(nodes, key=lambda n: (distance(node_xy[n], ship_to), n))
+    out = []
+    for sku, qty in lines:
+        need = qty
+        for n in order:
+            take = min(need, avail.get((sku, n), 0))
+            if take > 0:
+                out.append((sku, n, take))
+                need -= take
+            if need == 0:
+                break
+    return out
+
+
+def branch_and_bound(lines, node_xy, avail, ship_to, budget: int = 20_000):
+    """Search node sets for the lexicographic minimum (shipments, distance).
+
+    * Start from the greedy plan as the incumbent, so we always have an answer.
+    * Branch on the most constrained uncovered SKU (fewest nodes that still have it); each branch
+      adds one node that stocks it, nearest first.
+    * Prune when the partial set cannot beat the incumbent: one more node is needed, so
+      (|S| + 1, dist(S) + nearest remaining candidate) must still be lexicographically better.
+    * Stop after `budget` node expansions; then the best plan found so far is returned and the
+      result says it is not proven optimal. Cost: O(budget) set evaluations, each O(lines).
+    """
+    dist = {n: distance(xy, ship_to) for n, xy in node_xy.items()}
+    holders: dict[str, list[str]] = {}
+    for (sku, n), q in avail.items():
+        if q > 0:
+            holders.setdefault(sku, []).append(n)
+    for sku in holders:
+        holders[sku].sort(key=lambda n: (dist[n], n))
+
+    incumbent = greedy(lines, node_xy, avail, ship_to)
+    best_set = frozenset(n for _, n, _ in incumbent.assignments)
+    best = (incumbent.shipments, incumbent.distance)
+    expansions = 0
+    seen: set[frozenset] = set()
+    exhausted = True
+
+    def recurse(chosen: frozenset, need: dict[str, int], d: float):
+        nonlocal best, best_set, expansions, exhausted
+        uncovered = [s for s, q in need.items() if q > 0]
+        if not uncovered:
+            if (len(chosen), d) < best:
+                best, best_set = (len(chosen), d), chosen
+            return
+        # Most constrained SKU: fewest candidate nodes outside the current set.
+        sku = min(uncovered, key=lambda s: (len([n for n in holders.get(s, []) if n not in chosen]), s))
+        cands = [n for n in holders.get(sku, []) if n not in chosen]
+        if not cands:
+            return
+        if (len(chosen) + 1, d + dist[cands[0]]) >= best:
+            return  # even the cheapest extension cannot win
+        for n in cands:
+            if expansions >= budget:
+                exhausted = False
+                return
+            nxt = chosen | {n}
+            if nxt in seen:
+                continue
+            seen.add(nxt)
+            expansions += 1
+            if (len(nxt), d + dist[n]) >= best:
+                break  # candidates are sorted by distance: the rest are no better at this depth
+            recurse(nxt, {s: q - avail.get((s, n), 0) for s, q in need.items()}, d + dist[n])
+
+    recurse(frozenset(), {s: q for s, q in lines}, 0.0)
+    assignments = _assign(lines, best_set, avail, node_xy, ship_to)
+    shipments, total = _score(assignments, node_xy, ship_to)
+    return Plan(assignments, shipments, total, "branch_and_bound",
+                {"optimal": exhausted, "expansions": expansions,
+                 "greedy_baseline": {"shipments": incumbent.shipments,
+                                     "distance_km": round(incumbent.distance, 3)}}), incumbent
+
+
+def explain(plan: Plan, greedy_plan: Plan, lines, node_xy, avail, ship_to) -> dict:
+    """'Why this node': per chosen node what it ships; per nearer node, why it was not used."""
+    dist = {n: distance(xy, ship_to) for n, xy in node_xy.items()}
+    chosen = {n for _, n, _ in plan.assignments}
+    far = max((dist[n] for n in chosen), default=0.0)
+    needed = {s for s, _ in lines}
+    nodes = []
+    for n in sorted(chosen, key=lambda n: (dist[n], n)):
+        ships = [{"sku": s, "qty": q} for s, nn, q in plan.assignments if nn == n]
+        nodes.append({"node_id": n, "distance_km": round(dist[n], 3), "ships": ships,
+                      "reason": f"covers {len(ships)} of {len(lines)} line(s)"})
+    rejected = []
+    for n in sorted(node_xy, key=lambda n: (dist[n], n)):
+        if n in chosen or dist[n] >= far:
+            continue
+        has = sorted(s for s in needed if avail.get((s, n), 0) > 0)
+        if has:
+            rejected.append({"node_id": n, "distance_km": round(dist[n], 3), "has": has,
+                             "reason": "closer, but no cover using it has fewer shipments, or as few with less total distance"})
+    return {"nodes": nodes, "rejected_closer_nodes": rejected,
+            "vs_greedy": {"greedy_shipments": greedy_plan.shipments, "chosen_shipments": plan.shipments,
+                          "greedy_distance_km": round(greedy_plan.distance, 3),
+                          "chosen_distance_km": round(plan.distance, 3)}}
+
+
 def solve(lines, node_xy, avail, ship_to, budget: int = 20_000) -> Plan:
-    return greedy(lines, node_xy, avail, ship_to)
+    for sku, qty in lines:
+        if sum(q for (s, _), q in avail.items() if s == sku) < qty:
+            raise Infeasible(f"not enough node stock for {sku}")
+    plan, greedy_plan = branch_and_bound(lines, node_xy, avail, ship_to, budget)
+    plan.explanation["explanation"] = explain(plan, greedy_plan, lines, node_xy, avail, ship_to)
+    return plan

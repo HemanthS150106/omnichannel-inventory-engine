@@ -125,6 +125,16 @@ async def get_order(oid: uuid.UUID):
     return await app.state.saga.view(oid)
 
 
+@app.get("/orders/{oid}/allocation")
+async def explain_allocation(oid: uuid.UUID):
+    """Level 3: 'why this node' - the stored plan, its search stats and the greedy comparison."""
+    async with app.state.pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT state, explanation FROM orders WHERE id = $1", oid)
+    if row is None:
+        return JSONResponse(status_code=404, content={"error": "NOT_FOUND"})
+    return {"order_id": str(oid), "status": row["state"], "allocation": row["explanation"]}
+
+
 @app.get("/stock/{sku}")
 async def stock(sku: str):
     async with app.state.pool.acquire() as conn:
