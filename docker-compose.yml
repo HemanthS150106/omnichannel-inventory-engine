@@ -1,3 +1,20 @@
+x-app: &app
+  build: .
+  restart: unless-stopped
+  environment:
+    DATABASE_URL: postgresql://app:app@postgres:5432/inventory
+    PAYMENT_URL: http://payment:9000
+    RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-300}
+    PAYMENT_TIMEOUT_SECONDS: "2"
+    SAGA_LEASE_SECONDS: "15"
+  depends_on:
+    postgres: { condition: service_healthy }
+    payment: { condition: service_started }
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+    interval: 3s
+    retries: 20
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -11,3 +28,35 @@ services:
       test: ["CMD-SHELL", "pg_isready -U app -d inventory"]
       interval: 2s
       retries: 30
+
+  payment:
+    build: harness/payment_mock
+    environment:
+      DECLINE_RATE: "0.15"
+      TIMEOUT_RATE: "0.05"
+      TIMEOUT_DELAY_SECONDS: "5"
+    ports: ["9000:9000"]
+
+  app1:
+    <<: *app
+    ports: ["8081:8000"]
+
+  app2:
+    <<: *app
+    ports: ["8082:8000"]
+
+  lb:
+    image: nginx:1.27-alpine
+    volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["8080:8080"]
+    depends_on:
+      app1: { condition: service_healthy }
+      app2: { condition: service_healthy }
+
+  # Not started by `docker compose up`. Run with: docker compose run --rm harness python harness/load.py
+  harness:
+    build: { context: ., dockerfile: harness/Dockerfile }
+    profiles: ["harness"]
+    volumes: ["./harness/out:/srv/harness/out"]
+    depends_on:
+      lb: { condition: service_started }
