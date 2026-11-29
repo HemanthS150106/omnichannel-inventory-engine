@@ -3,11 +3,11 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import db, reservations, seed
+from . import db, idempotency, reservations, seed
 from .config import settings
 from .errors import ApiError
 
@@ -66,10 +66,19 @@ async def health():
     return {"ok": True, "replica": settings.replica_id}
 
 
-@app.post("/reservations", status_code=201)
-async def create_reservation(body: ReservationIn):
-    async with app.state.pool.acquire() as conn:
-        return await reservations.create(conn, [l.model_dump() for l in body.lines], settings.reservation_ttl_s)
+def _respond(result: idempotency.Result) -> JSONResponse:
+    return JSONResponse(status_code=result.code, content=result.body)
+
+
+@app.post("/reservations")
+async def create_reservation(body: ReservationIn, idempotency_key: str | None = Header(None)):
+    payload = body.model_dump()
+
+    async def work(conn):
+        return idempotency.Result(201, await reservations.create(conn, payload["lines"], settings.reservation_ttl_s))
+
+    return _respond(await idempotency.execute(app.state.pool, "reservations", idempotency_key, payload, work,
+                                              settings.idempotency_wait_s))
 
 
 @app.get("/reservations/{rid}")

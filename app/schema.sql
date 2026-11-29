@@ -38,6 +38,22 @@ CREATE TABLE IF NOT EXISTS reservations (
 CREATE INDEX IF NOT EXISTS reservations_active_expiry
     ON reservations (expires_at) WHERE status = 'ACTIVE';
 
+-- One row per (endpoint, Idempotency-Key). The row is inserted in the same transaction that does the
+-- work, so a crash can never leave a key half-applied. A concurrent replay blocks on the unique index
+-- until the first transaction commits, then reads the stored response.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    scope          TEXT NOT NULL,
+    key            TEXT NOT NULL,
+    request_hash   TEXT NOT NULL,
+    status         TEXT NOT NULL CHECK (status IN ('IN_PROGRESS', 'DONE')),
+    response_code  INT,
+    response_body  JSONB,
+    order_id       UUID,          -- set while a checkout saga is still running
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (scope, key)
+);
+CREATE INDEX IF NOT EXISTS idempotency_by_order ON idempotency_keys (order_id) WHERE order_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS reservation_lines (
     reservation_id  UUID NOT NULL REFERENCES reservations(id),
     sku             TEXT NOT NULL REFERENCES sku_stock(sku),

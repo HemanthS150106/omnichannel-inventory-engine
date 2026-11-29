@@ -2,7 +2,7 @@
 import asyncpg
 
 RESET_SQL = """
-TRUNCATE reservation_lines, reservations, node_stock, sku_stock, nodes CASCADE;
+TRUNCATE idempotency_keys, reservation_lines, reservations, node_stock, sku_stock, nodes CASCADE;
 """
 
 
