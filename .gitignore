@@ -5,3 +5,4 @@ __pycache__/
 harness/out/
 frontend/node_modules/
 frontend/dist/
+*_P1.zip
