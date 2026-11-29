@@ -16,7 +16,7 @@ import asyncpg
 
 from . import allocation, idempotency, reservations
 from .errors import NotFound, ReservationNotActive
-from .payment import CHARGED, DECLINED
+from .payment import CHARGED, DECLINED, NOT_CHARGED
 
 TERMINAL = {"CONFIRMED", "PAYMENT_DECLINED", "PAYMENT_FAILED", "FAILED"}
 HTTP_STATUS = {
@@ -95,35 +95,99 @@ class Saga:
     # ---- the driver: run steps until the order is terminal or must wait
 
     async def drive(self, oid: uuid.UUID, fresh: bool = False) -> idempotency.Result | None:
-        """Advance the saga. `fresh` = we are the request that just created it, so no charge has been
-        attempted yet. Returns the response to send, or None if another replica owns the saga."""
+        """Advance the saga as far as it can go now.
+
+        fresh=True: we are the HTTP request that just created the order, so no charge was attempted.
+        fresh=False: we are resuming (recovery). A PAYMENT_PENDING order may or may not have reached
+        the provider, so it is treated exactly like a timeout: resolve, never blindly re-charge.
+        Returns the response for this order, or None if another replica owns the saga.
+        """
         for _ in range(10):
             o = await self._load(oid)
             state = o["state"]
-            if state in TERMINAL or state == "PAYMENT_UNKNOWN":
+            if state in TERMINAL:
                 return await self._result(oid)
             if o["lease_owner"] != self.me:
-                return None
+                return await self._result(oid) if state == "PAYMENT_UNKNOWN" else None
             if state == "PAYMENT_PENDING":
-                outcome = await self.payments.charge(o["payment_key"], o["amount"]) if fresh else None
-                fresh = False
-                if outcome == CHARGED:
-                    await self._cas(oid, state, "PAID")
-                elif outcome == DECLINED:
-                    await self._finish_failed(oid, state, "PAYMENT_DECLINED", "payment declined")
+                if fresh:
+                    fresh = False
+                    outcome = await self.payments.charge(o["payment_key"], o["amount"])
+                    if outcome == CHARGED:
+                        await self._cas(oid, state, "PAID")
+                    elif outcome == DECLINED:
+                        await self._finish_failed(oid, state, "PAYMENT_DECLINED", "payment declined")
+                    else:
+                        await self._mark_unknown(oid, state, answer_client=True)
                 else:
-                    await self._mark_unknown(oid, state)
+                    await self._mark_unknown(oid, state, answer_client=False)
+            elif state == "PAYMENT_UNKNOWN":
+                await self._reconcile(o)
             elif state == "PAID":
                 await self._allocate_and_confirm(oid)
         return await self._result(oid)
 
+    async def recover_once(self, batch: int = 20) -> int:
+        """Run by every replica every second. Picks up sagas whose lease has expired (owner crashed,
+        or released on purpose for PAYMENT_UNKNOWN) and drives them. SKIP LOCKED + the lease mean
+        each saga is resumed by exactly one replica."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            rows = await conn.fetch(
+                """SELECT id, state, lease_owner FROM orders
+                   WHERE state IN ('PAYMENT_PENDING', 'PAYMENT_UNKNOWN', 'PAID')
+                     AND lease_until <= now() AND next_attempt_at <= now()
+                   ORDER BY next_attempt_at LIMIT $1
+                   FOR UPDATE SKIP LOCKED""",
+                batch,
+            )
+            for r in rows:
+                await conn.execute(
+                    """UPDATE orders SET lease_owner = $2, lease_until = now() + make_interval(secs => $3)
+                       WHERE id = $1""",
+                    r["id"], self.me, float(self.lease_s),
+                )
+                await self._log(conn, r["id"], r["state"], r["state"],
+                                f"lease taken over from {r['lease_owner'] or 'nobody'}")
+        for r in rows:
+            await self.drive(r["id"], fresh=False)
+        return len(rows)
+
     # ---- steps
 
-    async def _mark_unknown(self, oid, frm):
+    async def _mark_unknown(self, oid, frm, answer_client: bool):
+        """Stock stays held; the order waits for reconciliation. The in-request path answers the
+        client 202 now and hands the order to the recovery loop; the recovery path keeps the lease
+        and reconciles straight away."""
         async with self.pool.acquire() as conn, conn.transaction():
-            if await self._cas(oid, frm, "PAYMENT_UNKNOWN", conn=conn, release_lease=True,
+            if await self._cas(oid, frm, "PAYMENT_UNKNOWN", conn=conn, release_lease=answer_client,
                                detail="payment outcome unknown; stock stays held"):
-                await idempotency.complete(conn, oid, 202, await self._view(conn, oid))
+                await conn.execute(
+                    "UPDATE orders SET next_attempt_at = now() + interval '1 second' WHERE id = $1", oid
+                )
+                if answer_client:
+                    await idempotency.complete(conn, oid, 202, await self._view(conn, oid))
+
+    async def _reconcile(self, o):
+        """Turn PAYMENT_UNKNOWN into a definite answer with the provider's void-or-confirm call."""
+        oid = o["id"]
+        answer = await self.payments.resolve(o["payment_key"])
+        if answer == CHARGED:
+            await self._cas(oid, "PAYMENT_UNKNOWN", "PAID", detail="reconciled: charged")
+        elif answer == NOT_CHARGED:
+            await self._finish_failed(oid, "PAYMENT_UNKNOWN", "PAYMENT_FAILED", "reconciled: not charged")
+        else:
+            await self._backoff(oid, "provider still unknown")
+
+    async def _backoff(self, oid, why):
+        """Give the saga back with an exponential delay (1 s .. 30 s); any replica may retry it."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                """UPDATE orders SET attempts = attempts + 1, lease_owner = NULL, lease_until = now(),
+                          next_attempt_at = now() + make_interval(secs => least(30, power(2, attempts))::float)
+                   WHERE id = $1 AND lease_owner = $2""",
+                oid, self.me,
+            )
+            await self._log(conn, oid, None, "BACKOFF", why)
 
     async def _finish_failed(self, oid, frm, to, reason):
         """Terminal failure: undo exactly what was done (the hold), in the same transaction."""
@@ -135,6 +199,18 @@ class Saga:
             await idempotency.complete(conn, oid, HTTP_STATUS[to], await self._view(conn, oid))
 
     async def _allocate_and_confirm(self, oid):
+        try:
+            await self._allocate_tx(oid)
+        except allocation.Infeasible as e:
+            # Cannot happen while sku_stock.sellable == sum of node sellable (the pool guarantees a cover
+            # exists), but if node stock was changed underneath us: refund, then release.
+            o = await self._load(oid)
+            if await self.payments.refund(o["payment_key"]):
+                await self._finish_failed(oid, "PAID", "FAILED", f"allocation impossible, refunded: {e}")
+            else:
+                await self._backoff(oid, "allocation impossible and refund failed; will retry")
+
+    async def _allocate_tx(self, oid):
         async with self.pool.acquire() as conn, conn.transaction():
             o = await conn.fetchrow("SELECT * FROM orders WHERE id = $1 FOR UPDATE", oid)
             if o["state"] != "PAID" or o["lease_owner"] != self.me:

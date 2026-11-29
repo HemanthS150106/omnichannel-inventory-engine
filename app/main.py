@@ -66,6 +66,11 @@ async def lifespan(app: FastAPI):
                 while await reservations.sweep_expired(conn):
                     pass
         tasks.append(asyncio.create_task(_loop("sweeper", settings.sweep_interval_s, sweep)))
+
+        async def recover():
+            while await app.state.saga.recover_once():
+                pass
+        tasks.append(asyncio.create_task(_loop("saga-recovery", settings.recovery_interval_s, recover)))
     yield
     for t in tasks:
         t.cancel()
