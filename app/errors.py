@@ -31,3 +31,28 @@ class NotFound(ApiError):
 class ReservationNotActive(ApiError):
     status = 410
     code = "RESERVATION_NOT_ACTIVE"
+
+
+class Unauthorized(ApiError):
+    status = 401
+    code = "UNAUTHORIZED"
+
+
+class BadCredentials(ApiError):
+    status = 401
+    code = "BAD_CREDENTIALS"
+
+
+class UsernameTaken(ApiError):
+    status = 409
+    code = "USERNAME_TAKEN"
+
+
+class InvalidSignup(ApiError):
+    status = 422
+    code = "INVALID_SIGNUP"
+
+
+class Forbidden(ApiError):
+    status = 403
+    code = "FORBIDDEN"

@@ -22,3 +22,15 @@ async def migrate(pool: asyncpg.Pool) -> None:
             await conn.execute(SCHEMA)
         finally:
             await conn.execute("SELECT pg_advisory_unlock($1)", _MIGRATION_LOCK)
+
+
+async def seed_if_empty(pool: asyncpg.Pool, data: dict, max_shards: int = 1) -> None:
+    """Load `data` only on a brand-new database. Both replicas start at once, so take the lock."""
+    from . import seed
+    async with pool.acquire() as conn:
+        await conn.execute("SELECT pg_advisory_lock($1)", _MIGRATION_LOCK)
+        try:
+            if not await conn.fetchval("SELECT 1 FROM nodes LIMIT 1"):
+                await seed.load(conn, data, max_shards)
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock($1)", _MIGRATION_LOCK)

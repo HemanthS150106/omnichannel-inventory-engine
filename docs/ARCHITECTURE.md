@@ -1,23 +1,24 @@
 # Architecture — Omnichannel Inventory Reservation & Allocation Engine (P1)
 
-Initial architecture, written before implementation. Diagrams are Mermaid (render on GitHub).
+Written before implementation and kept in sync with what was built. Diagrams are Mermaid (render on GitHub).
 
 ## 1. The hard core
 
 | # | Problem | Chosen approach |
 |---|---|---|
-| 1 | Zero oversell across 2 replicas, no global lock | One conditional `UPDATE` per SKU row (row lock only on that SKU) + DB `CHECK` constraint as a backstop |
+| 1 | Zero oversell across 2 replicas, no global lock | One conditional `UPDATE` on one shard row of the SKU (row lock only there) + per-shard DB `CHECK` as a backstop |
 | 2 | Payment timeout = unknown | Explicit `PAYMENT_UNKNOWN` state, stock stays held, resolved by provider **void-or-confirm** by idempotency key |
 | 3 | Allocation is set-cover-like | Branch-and-bound over node sets, objective (shipments, distance), greedy as incumbent, expansion budget |
 | 4 | Saga recovery after `kill -9` | Saga state in `orders` row + lease; every replica runs a recovery loop that takes over expired leases |
+| L3 | Hot SKU in a flash sale | Each SKU's online stock split over up to 8 counter shards; a hold locks one free shard (measured ×3.2) |
 
 ## 2. Component diagram
 
 ```mermaid
 flowchart LR
-    client([Web / Mobile / Store clients])
+    client([React shop: shoppers + admins<br/>Web / Mobile / Store clients])
     harness([harness/: load, chaos, invariant checker])
-    lb[nginx<br/>round-robin :8080]
+    lb[nginx :8080<br/>static React app<br/>/api round-robin]
 
     subgraph R1[app replica 1]
         api1[HTTP API<br/>FastAPI]
@@ -51,22 +52,43 @@ and compare-and-set updates. Time is always the **database clock** (`now()`), ne
 ```mermaid
 erDiagram
     NODES ||--o{ NODE_STOCK : holds
-    SKU_STOCK ||--o{ NODE_STOCK : "split across"
+    SKU_CATALOG ||--o{ NODE_STOCK : "split across"
+    SKU_CATALOG ||--|{ SKU_SHARD : "online pool in shards"
+    RESERVATIONS ||--o{ RESERVATION_SHARDS : "held on"
     RESERVATIONS ||--|{ RESERVATION_LINES : contains
     RESERVATIONS ||--o| ORDERS : "checked out as"
     ORDERS ||--o{ ORDER_ALLOCATIONS : "ships from"
     ORDERS ||--o{ SAGA_LOG : audit
     IDEMPOTENCY_KEYS }o--o| ORDERS : "pending result for"
+    USERS ||--o{ SESSIONS : "logged in as"
+    USERS ||--o{ RESERVATIONS : makes
+    USERS ||--o{ ORDERS : places
+
+    USERS { uuid id PK
+            text username UK "lower-case"
+            text password_hash "pbkdf2_sha256" }
+    SESSIONS { text token_hash PK "sha256 of bearer token"
+               uuid user_id FK
+               timestamptz expires_at }
 
     NODES { text id PK
             text kind "WAREHOUSE|STORE"
             float x
             float y }
-    SKU_STOCK { text sku PK
-                bigint price "minor units"
-                int sellable "sum(on_hand - safety)"
+    SKU_CATALOG { text sku PK
+                  text name
+                  text category
+                  bigint price "minor units"
+                  int sellable "sum(on_hand - safety)" }
+    SKU_SHARD { text sku PK
+                int shard PK
+                int sellable "share of the SKU's sellable"
                 int reserved
                 int sold "CHECK reserved+sold <= sellable" }
+    RESERVATION_SHARDS { uuid reservation_id PK
+                         text sku PK
+                         int shard PK
+                         int qty }
     NODE_STOCK { text sku PK
                  text node_id PK
                  int on_hand
@@ -105,13 +127,21 @@ erDiagram
                text replica }
 ```
 
-**Two levels of stock.** A reservation holds units in the per-SKU online pool (`sku_stock.reserved`).
+**Two levels of stock.** A reservation holds units in the per-SKU online pool, which is split into shard rows
+(`sku_shard.reserved`; the `sku_stock` view sums them per SKU). Shards exist only so shoppers of one hot SKU
+lock different rows.
 The node is chosen only after payment, when the whole basket and destination are known. Because
 `sellable` equals the sum of every node's `on_hand − safety_stock`, any reserved quantity can always be
 covered by some set of nodes, so allocation never fails for lack of stock.
 
+**Users own bookings, not stock.** `reservations.user_id` and `orders.user_id` record who booked. The stock
+tables have no user column, so many users competing for one unit is the same shard race. Idempotency
+scopes are per user (`reservations:<user>`, `checkout:<user>`). Sessions are rows in Postgres, so a token from
+one replica works on the other, and a user stays logged in when a replica is killed.
+
 Invariants:
 - per SKU: `sold + reserved + available = sellable` (initial)
+- every order belongs to the same user as its reservation
 - per node: `allocated ≤ on_hand − safety_stock` (never touches safety stock)
 - `sum(node allocated) = sku sold`
 
@@ -119,8 +149,10 @@ Invariants:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> ACTIVE: POST /reservations<br/>(conditional UPDATE per SKU)
-    ACTIVE --> EXPIRED: sweeper, expires_at <= now()<br/>stock returned in same tx
+    [*] --> ACTIVE: add to cart / POST /reservations<br/>(conditional UPDATE on a shard of each SKU)
+    ACTIVE --> ACTIVE: cart change or activity ping<br/>expires_at = now() + 5 min
+    ACTIVE --> EXPIRED: sweeper, 5 min idle (expires_at <= now())<br/>stock returned in same tx
+    ACTIVE --> RELEASED: cart emptied by the shopper
     ACTIVE --> CHECKED_OUT: POST /checkout<br/>(only if not expired)
     CHECKED_OUT --> CONSUMED: allocation + confirm
     CHECKED_OUT --> RELEASED: payment declined / not charged<br/>stock returned in same tx
@@ -164,8 +196,9 @@ sequenceDiagram
     participant DB as Postgres
     participant P as Payment
 
-    C->>A: POST /checkout (Idempotency-Key k)
-    A->>DB: BEGIN; INSERT idempotency(k) ; reservation ACTIVE→CHECKED_OUT ;<br/>INSERT order PAYMENT_PENDING (lease=me) ; COMMIT
+    C->>A: POST /checkout (Bearer token, Idempotency-Key k)
+    A->>DB: session token hash → user u (any replica can check it)
+    A->>DB: BEGIN; INSERT idempotency(checkout:u, k) ; reservation ACTIVE→CHECKED_OUT ;<br/>INSERT order PAYMENT_PENDING (lease=me) ; COMMIT
     A->>P: POST /charges {key=order_id}
     alt charged
         P-->>A: 200 CHARGED
@@ -261,7 +294,7 @@ flowchart TB
         pay[payment-mock]
         a1[app1]
         a2[app2]
-        lb[nginx :8080]
+        lb[nginx :8080<br/>React shop on /<br/>API on /api]
     end
     lb --> a1 & a2
     a1 & a2 --> pg

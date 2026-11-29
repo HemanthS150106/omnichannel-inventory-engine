@@ -46,12 +46,21 @@ def generate(seed: int, n_skus: int = 50, target_units: int = 1200) -> dict:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--base", default=os.getenv("HARNESS_BASE", "http://localhost:8080"))
+    ap.add_argument("--base", default=os.getenv("HARNESS_BASE", "http://localhost:8080/api"))
+    ap.add_argument("--admin-code", default=os.getenv("ADMIN_SIGNUP_CODE", "admin-dev-code"))
     args = ap.parse_args()
     data = generate(args.seed)
     OUT.mkdir(exist_ok=True)
     (OUT / "dataset.json").write_text(json.dumps(data))
-    r = httpx.post(f"{args.base}/admin/seed", json=data, timeout=60)
+    # Seeding is an admin action: create (or reuse) the harness's admin account first.
+    creds = {"username": "harness-admin", "password": f"harness-{args.admin_code}"}
+    r = httpx.post(f"{args.base}/auth/register", json={**creds, "role": "ADMIN", "admin_code": args.admin_code},
+                   timeout=60)
+    if r.status_code == 409:
+        r = httpx.post(f"{args.base}/auth/login", json=creds, timeout=60)
+    r.raise_for_status()
+    token = r.json()["token"]
+    r = httpx.post(f"{args.base}/admin/seed", json=data, timeout=60, headers={"Authorization": f"Bearer {token}"})
     r.raise_for_status()
     units = sum(max(s["on_hand"] - s["safety_stock"], 0) for s in data["stock"])
     print(f"seeded {len(data['nodes'])} nodes, {len(data['skus'])} SKUs, {units} sellable units "

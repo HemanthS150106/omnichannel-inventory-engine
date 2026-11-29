@@ -16,6 +16,11 @@ class Settings:
     recovery_interval_s: float = float(os.getenv("RECOVERY_INTERVAL_SECONDS", "1.0"))
     idempotency_wait_s: float = float(os.getenv("IDEMPOTENCY_WAIT_SECONDS", "30"))
     allocation_budget: int = int(os.getenv("ALLOCATION_NODE_BUDGET", "20000"))
+    session_ttl_s: int = int(os.getenv("SESSION_TTL_SECONDS", "86400"))
+    # Anyone who knows this code can create an admin account. Empty = admin sign-up disabled.
+    admin_signup_code: str = os.getenv("ADMIN_SIGNUP_CODE", "")
+    # Hot-SKU handling: each SKU's online stock is split over up to this many counter rows.
+    stock_shards: int = int(os.getenv("STOCK_SHARDS", "8"))
     background: bool = os.getenv("BACKGROUND_WORKERS", "1") == "1"
     # Unique per process: used as the saga lease owner.
     replica_id: str = field(default_factory=lambda: f"{socket.gethostname()}-{uuid.uuid4().hex[:6]}")

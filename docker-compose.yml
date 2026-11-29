@@ -7,6 +7,10 @@ x-app: &app
     RESERVATION_TTL_SECONDS: ${RESERVATION_TTL_SECONDS:-300}
     PAYMENT_TIMEOUT_SECONDS: "2"
     SAGA_LEASE_SECONDS: "15"
+    # Needed to create an admin account (and used by the harness). Change it for anything real.
+    ADMIN_SIGNUP_CODE: ${ADMIN_SIGNUP_CODE:-admin-dev-code}
+    # Hot-SKU handling: each SKU's online stock is split over up to this many counter rows.
+    STOCK_SHARDS: ${STOCK_SHARDS:-8}
   depends_on:
     postgres: { condition: service_healthy }
     payment: { condition: service_started }
@@ -45,9 +49,11 @@ services:
     <<: *app
     ports: ["8082:8000"]
 
+  # nginx: serves the React shop on / and load-balances /api/* across app1 and app2.
   lb:
-    image: nginx:1.27-alpine
-    volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    build: frontend
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
     ports: ["8080:8080"]
     depends_on:
       app1: { condition: service_healthy }

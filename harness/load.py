@@ -3,9 +3,10 @@ mid-run, then a replay of random idempotency keys that must return identical res
 
     python harness/load.py --n 5000 --concurrency 200 --kill app1 --kill-after 3
 
-Behaves like a real client: on a network error (e.g. the replica it hit was killed) it retries the
-SAME request with the SAME Idempotency-Key. 10% of shoppers only reserve and then abandon the cart,
-so expiry is exercised too.
+Behaves like real clients: --users accounts are registered and logged in first, and every request
+is made by one of them (so many different users compete for the same stock). On a network error
+(e.g. the replica it hit was killed) a client retries the SAME request with the SAME Idempotency-Key
+and the SAME session. 10% of requests only reserve and then abandon the cart, so expiry is exercised.
 """
 import argparse
 import os
@@ -24,11 +25,14 @@ OUT = Path(__file__).parent / "out"
 DSN = os.getenv("HARNESS_DSN", "postgresql://app:app@localhost:5432/inventory")
 
 
-async def send(client, path, key, body, retries=8):
+async def send(client, path, key, body, token=None, retries=8):
     delay = 0.3
+    headers = {"Idempotency-Key": key} if key else {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     for attempt in range(retries):
         try:
-            r = await client.post(path, json=body, headers={"Idempotency-Key": key})
+            r = await client.post(path, json=body, headers=headers)
             if r.status_code in (502, 503, 504) or (r.status_code == 409 and r.json().get("error") == "REQUEST_IN_PROGRESS"):
                 raise httpx.TransportError(f"retryable {r.status_code}")
             return r.status_code, r.json()
@@ -38,17 +42,37 @@ async def send(client, path, key, body, retries=8):
     return -1, {"error": "CLIENT_GAVE_UP"}
 
 
-def make_requests(n, skus, rng, run, abandon):
+async def make_users(client, run, n, concurrency):
+    """Register + log in n users. Registration is retried like any write: a 409 USERNAME_TAKEN on a
+    retry means the first attempt landed, so the client just logs in."""
+    sem = asyncio.Semaphore(concurrency)
+    password = f"pw-{run}-secret"
+
+    async def one(i):
+        creds = {"username": f"{run}-u{i}", "password": password}
+        async with sem:
+            code, body = await send(client, "/auth/register", None, creds)
+            if code == 409 and body.get("error") == "USERNAME_TAKEN":
+                code, body = await send(client, "/auth/login", None, creds)
+        if code not in (200, 201):
+            raise SystemExit(f"could not create user {creds['username']}: {code} {body}")
+        return body["token"]
+
+    return await asyncio.gather(*[one(i) for i in range(n)])
+
+
+def make_requests(n, skus, rng, run, abandon, n_users):
     hot = skus[:10]  # flash sale: most demand on a few SKUs
     reqs = []
     for i in range(n):
         pool = hot if rng.random() < 0.6 else skus
         lines = [{"sku": s, "qty": rng.randint(1, 2)} for s in rng.sample(pool, rng.randint(1, 3))]
         ship = {"x": round(rng.uniform(0, 500), 1), "y": round(rng.uniform(0, 500), 1)}
+        user = rng.randrange(n_users)
         if rng.random() < abandon:
-            reqs.append(("/reservations", f"{run}-res-{i}", {"lines": lines}))
+            reqs.append(("/reservations", f"{run}-res-{i}", {"lines": lines}, user))
         else:
-            reqs.append(("/checkout", f"{run}-chk-{i}", {"lines": lines, "ship_to": ship}))
+            reqs.append(("/checkout", f"{run}-chk-{i}", {"lines": lines, "ship_to": ship}, user))
     return reqs
 
 
@@ -70,11 +94,12 @@ def kill_later(target, after, restart_after):
 
 async def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default=os.getenv("HARNESS_BASE", "http://localhost:8080"))
+    ap.add_argument("--base", default=os.getenv("HARNESS_BASE", "http://localhost:8080/api"))
     ap.add_argument("--n", type=int, default=5000)
     ap.add_argument("--concurrency", type=int, default=200)
     ap.add_argument("--replay", type=int, default=500)
     ap.add_argument("--abandon", type=float, default=0.10)
+    ap.add_argument("--users", type=int, default=200, help="distinct logged-in shoppers")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--kill", default=None, help="compose service to kill -9 mid-run, e.g. app1")
     ap.add_argument("--kill-after", type=float, default=3.0)
@@ -85,15 +110,21 @@ async def main():
     run = f"run{int(time.time())}"
     dataset = json.loads((OUT / "dataset.json").read_text())
     skus = [s["sku"] for s in dataset["skus"]]
-    reqs = make_requests(args.n, skus, rng, run, args.abandon)
+    reqs = make_requests(args.n, skus, rng, run, args.abandon, args.users)
 
     sem = asyncio.Semaphore(args.concurrency)
     results: dict[str, tuple] = {}
     limits = httpx.Limits(max_connections=args.concurrency, max_keepalive_connections=args.concurrency)
     async with httpx.AsyncClient(base_url=args.base, timeout=30, limits=limits) as client:
-        async def one(path, key, body):
+        t_users = time.perf_counter()
+        tokens = await make_users(client, run, args.users, min(args.concurrency, 50))
+        print(f"{args.users} users registered and logged in ({time.perf_counter() - t_users:.1f}s)")
+        owner: dict[str, int] = {}
+
+        async def one(path, key, body, user):
+            owner[key] = user
             async with sem:
-                results[key] = (path, body, *await send(client, path, key, body))
+                results[key] = (path, body, *await send(client, path, key, body, tokens[user]))
 
         killer = kill_later(args.kill, args.kill_after, args.restart_after) if args.kill else None
         t0 = time.perf_counter()
@@ -111,7 +142,7 @@ async def main():
         mismatches = 0
         for key in sample:
             path, body, code, resp = results[key]
-            code2, resp2 = await send(client, path, key, body)
+            code2, resp2 = await send(client, path, key, body, tokens[owner[key]])
             if (code2, resp2) != (code, resp):
                 mismatches += 1
                 if mismatches <= 5:
@@ -125,6 +156,9 @@ async def main():
     print(f"\n{len(reqs)} requests in {elapsed:.1f}s ({len(reqs) / elapsed:.0f} req/s)")
     for (path, code, what), c in sorted(hist.items(), key=lambda x: (x[0][0], x[0][1])):
         print(f"  {path:14} {code:>4} {what:<22} {c}")
+    per_user = Counter(owner[k] for k, v in results.items() if v[0] == "/checkout" and v[2] == 201)
+    print(f"{len(per_user)} of {args.users} users got at least one confirmed order "
+          f"(most by one user: {max(per_user.values(), default=0)})")
     print(f"replayed {len(sample)} keys: {mismatches} mismatches; orders {orders_before} -> {orders_after}")
     OUT.mkdir(exist_ok=True)
     (OUT / "results.json").write_text(json.dumps({k: list(v) for k, v in results.items()}))

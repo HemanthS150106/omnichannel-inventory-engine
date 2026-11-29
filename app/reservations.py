@@ -1,15 +1,17 @@
-"""Reservations: hold stock in the per-SKU online pool for a limited time.
+"""Reservations: hold stock in the online pool for a limited time.
 
-Zero oversell comes from one conditional UPDATE per SKU. It row-locks only that SKU, so two carts
-for different SKUs never wait for each other (no global lock). SKUs are always touched in sorted
-order so two carts that share SKUs cannot deadlock.
+Zero oversell comes from conditional updates on the SKU's shard rows (see stock.py). A hold locks
+only rows of the SKUs in the cart, so carts for different SKUs never wait for each other (no global
+lock), and shards let even shoppers of the same hot SKU proceed in parallel. SKUs are always touched
+in sorted order so two carts that share SKUs cannot deadlock.
 """
 import uuid
 from collections import defaultdict
 
 import asyncpg
 
-from .errors import NotFound, OutOfStock, UnknownSku
+from . import stock
+from .errors import NotFound
 
 
 def normalise_lines(lines: list[dict]) -> list[tuple[str, int]]:
@@ -20,38 +22,24 @@ def normalise_lines(lines: list[dict]) -> list[tuple[str, int]]:
     return sorted(merged.items())
 
 
-async def hold(conn: asyncpg.Connection, lines: list[tuple[str, int]]) -> None:
-    """Add `lines` to the reserved counters. Must run inside a transaction; raises on shortage."""
+async def hold(conn: asyncpg.Connection, rid: uuid.UUID, lines: list[tuple[str, int]]) -> None:
+    """Hold `lines` (sorted) for reservation `rid`. Must run inside a transaction; raises on shortage,
+    which rolls the whole hold back."""
     for sku, qty in lines:
-        ok = await conn.fetchval(
-            """UPDATE sku_stock SET reserved = reserved + $2
-               WHERE sku = $1 AND sellable - reserved - sold >= $2
-               RETURNING 1""",
-            sku, qty,
-        )
-        if ok is None:
-            exists = await conn.fetchval("SELECT 1 FROM sku_stock WHERE sku = $1", sku)
-            if not exists:
-                raise UnknownSku(f"unknown sku {sku}", sku=sku)
-            raise OutOfStock(f"not enough stock for {sku}", sku=sku)
+        await stock.take(conn, rid, sku, qty)
 
 
-async def unhold(conn: asyncpg.Connection, lines: list[tuple[str, int]]) -> None:
-    for sku, qty in sorted(lines):
-        await conn.execute("UPDATE sku_stock SET reserved = reserved - $2 WHERE sku = $1", sku, qty)
-
-
-async def create(conn: asyncpg.Connection, lines: list[dict], ttl_s: int) -> dict:
+async def create(conn: asyncpg.Connection, lines: list[dict], ttl_s: int, user_id: uuid.UUID | None = None) -> dict:
     norm = normalise_lines(lines)
     rid = uuid.uuid4()
     async with conn.transaction():
-        await hold(conn, norm)
         expires_at = await conn.fetchval(
-            """INSERT INTO reservations (id, status, expires_at)
-               VALUES ($1, 'ACTIVE', now() + make_interval(secs => $2))
+            """INSERT INTO reservations (id, status, expires_at, user_id)
+               VALUES ($1, 'ACTIVE', now() + make_interval(secs => $2), $3)
                RETURNING expires_at""",
-            rid, float(ttl_s),
+            rid, float(ttl_s), user_id,
         )
+        await hold(conn, rid, norm)
         await conn.executemany(
             "INSERT INTO reservation_lines (reservation_id, sku, qty) VALUES ($1, $2, $3)",
             [(rid, sku, qty) for sku, qty in norm],
@@ -64,8 +52,12 @@ async def create(conn: asyncpg.Connection, lines: list[dict], ttl_s: int) -> dic
     }
 
 
-async def get(conn: asyncpg.Connection, rid: uuid.UUID) -> dict:
-    row = await conn.fetchrow("SELECT id, status, expires_at FROM reservations WHERE id = $1", rid)
+async def get(conn: asyncpg.Connection, rid: uuid.UUID, user_id: uuid.UUID | None = None) -> dict:
+    """user_id given => only that user's reservation is visible (someone else's looks like 404)."""
+    row = await conn.fetchrow(
+        "SELECT id, status, expires_at FROM reservations WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)",
+        rid, user_id,
+    )
     if row is None:
         raise NotFound("reservation not found")
     lines = await lines_of(conn, rid)
@@ -97,7 +89,7 @@ async def release(conn: asyncpg.Connection, rid: uuid.UUID, from_status: str, to
         )
         if not moved:
             return False
-        await unhold(conn, await lines_of(conn, rid))
+        await stock.release_all(conn, [rid])
         return True
 
 
@@ -116,10 +108,5 @@ async def sweep_expired(conn: asyncpg.Connection, batch: int = 200) -> int:
             return 0
         id_list = [r["id"] for r in ids]
         await conn.execute("UPDATE reservations SET status = 'EXPIRED' WHERE id = ANY($1)", id_list)
-        totals = await conn.fetch(
-            """SELECT sku, sum(qty)::int AS qty FROM reservation_lines
-               WHERE reservation_id = ANY($1) GROUP BY sku ORDER BY sku""",
-            id_list,
-        )
-        await unhold(conn, [(r["sku"], r["qty"]) for r in totals])
+        await stock.release_all(conn, id_list)
         return len(id_list)

@@ -33,7 +33,8 @@ async def test_error_results_are_replayed_too(pool):
     assert first.code == 409
     # Stock appears afterwards - the replay must still return the original 409.
     async with pool.acquire() as conn:
-        await conn.execute("UPDATE sku_stock SET sellable = 100 WHERE sku = 'LAST'")
+        await conn.execute("UPDATE sku_catalog SET sellable = 100 WHERE sku = 'LAST'")
+        await conn.execute("UPDATE sku_shard SET sellable = 100 WHERE sku = 'LAST'")
     again = await idempotency.execute(pool, "reservations", "k-oos", body, reserve_work(body))
     assert (again.code, again.body) == (first.code, first.body)
 

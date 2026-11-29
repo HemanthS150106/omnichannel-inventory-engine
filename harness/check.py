@@ -45,6 +45,30 @@ async def main():
         order_lines = await conn.fetch(
             """SELECT o.id, l.sku, l.qty FROM orders o JOIN reservation_lines l ON l.reservation_id = o.reservation_id
                WHERE o.state = 'CONFIRMED'""")
+        # Ownership: every booking made through the API belongs to a user, and an order belongs to
+        # the same user as the reservation it was checked out from.
+        orphan_orders = await conn.fetchval(
+            """SELECT count(*) FROM orders o JOIN reservations r ON r.id = o.reservation_id
+               WHERE o.user_id IS NULL OR o.user_id IS DISTINCT FROM r.user_id""")
+        orphan_res = await conn.fetchval("SELECT count(*) FROM reservations WHERE user_id IS NULL")
+        users_with_orders = await conn.fetchval("SELECT count(DISTINCT user_id) FROM orders")
+        # Sharded counters: each shard's reserved/sold equals what reservations recorded on it, and
+        # every open or consumed line is fully accounted for on its shards.
+        shard_drift = await conn.fetchval(
+            """SELECT count(*) FROM (
+                 SELECT s.sku, s.shard FROM sku_shard s
+                 LEFT JOIN reservation_shards x ON x.sku = s.sku AND x.shard = s.shard
+                 LEFT JOIN reservations r ON r.id = x.reservation_id
+                 GROUP BY s.sku, s.shard, s.reserved, s.sold
+                 HAVING s.reserved <> coalesce(sum(x.qty) FILTER (WHERE r.status IN ('ACTIVE', 'CHECKED_OUT')), 0)
+                     OR s.sold <> coalesce(sum(x.qty) FILTER (WHERE r.status = 'CONSUMED'), 0)) d""")
+        line_drift = await conn.fetchval(
+            """SELECT count(*) FROM (
+                 SELECT l.reservation_id FROM reservation_lines l JOIN reservations r ON r.id = l.reservation_id
+                 LEFT JOIN reservation_shards x ON x.reservation_id = l.reservation_id AND x.sku = l.sku
+                 WHERE r.status IN ('ACTIVE', 'CHECKED_OUT', 'CONSUMED')
+                 GROUP BY l.reservation_id, l.sku, l.qty HAVING l.qty <> coalesce(sum(x.qty), 0)) d""")
+        shard_rows = await conn.fetchval("SELECT count(*) FROM sku_shard")
         open_res = await conn.fetchval(
             "SELECT count(*) FROM reservations WHERE status IN ('ACTIVE', 'CHECKED_OUT')")
     await conn.close()
@@ -95,14 +119,21 @@ async def main():
             errors.append(f"order {o['id']} CONFIRMED but provider says {rec and rec['status']}")
         if o["state"] in ("PAYMENT_DECLINED", "PAYMENT_FAILED", "FAILED") and charged:
             errors.append(f"order {o['id']} {o['state']} but card is CHARGED (not refunded)")
+    if shard_drift or line_drift:
+        errors.append(f"shards: {shard_drift} shard counters differ from recorded holds, "
+                      f"{line_drift} lines not fully recorded on shards")
+    if orphan_orders or orphan_res:
+        errors.append(f"ownership: {orphan_orders} orders without/with a different user than their reservation, "
+                      f"{orphan_res} reservations without a user")
+
     open_sagas = sum(states[s] for s in ("PAYMENT_PENDING", "PAYMENT_UNKNOWN", "PAID"))
     if args.settled and (open_sagas or open_res):
         errors.append(f"not settled: {open_sagas} open sagas, {open_res} open reservations")
 
     total = sum(initial.values())
-    print(f"SKUs {len(initial)}, nodes rows {len(node_init)}, initial units {total}, "
+    print(f"SKUs {len(initial)} over {shard_rows} counter shards, nodes rows {len(node_init)}, initial units {total}, "
           f"sold {sum(sold_by_sku.values())}, reserved {sum(s['reserved'] for s in skus.values())}")
-    print("orders by state:", dict(sorted(states.items())))
+    print("orders by state:", dict(sorted(states.items())), f"from {users_with_orders} users")
     if errors:
         print(f"\nINVARIANTS BROKEN ({len(errors)}):")
         for e in errors[:50]:

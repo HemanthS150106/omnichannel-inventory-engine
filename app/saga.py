@@ -14,7 +14,7 @@ import uuid
 
 import asyncpg
 
-from . import allocation, idempotency, reservations
+from . import allocation, idempotency, reservations, stock
 from .errors import NotFound, ReservationNotActive
 from .payment import CHARGED, DECLINED, NOT_CHARGED
 
@@ -38,56 +38,66 @@ class Saga:
         self.lease_s = lease_s
         self.budget = budget
 
-    async def checkout(self, key: str | None, payload: dict, wait_s: float = 30.0) -> idempotency.Result:
-        """POST /checkout: idempotent start, then drive the saga in-request."""
-        first = await idempotency.execute(self.pool, "checkout", key, payload,
-                                          lambda conn: self.start(conn, payload), wait_s)
+    async def checkout(self, key: str | None, payload: dict, wait_s: float = 30.0,
+                       user_id: uuid.UUID | None = None) -> idempotency.Result:
+        """POST /checkout: idempotent start, then drive the saga in-request.
+
+        Idempotency keys are scoped per user: two users who happen to send the same key get two
+        independent orders, and one can never be handed the other's stored response."""
+        scope = "checkout" if user_id is None else f"checkout:{user_id}"
+        first = await idempotency.execute(self.pool, scope, key, payload,
+                                          lambda conn: self.start(conn, payload, user_id), wait_s)
         if first.pending_order_id is None:
             return first  # a replay, or a failure before the saga started (409/410)
         result = await self.drive(first.pending_order_id, fresh=True)
         if result is None:  # lost the lease mid-way; whoever owns it now will write the answer
-            result = await idempotency.wait_for(self.pool, "checkout", key, idempotency.request_hash(payload), wait_s)
+            result = await idempotency.wait_for(self.pool, scope, key, idempotency.request_hash(payload), wait_s)
         return result
 
     # ---- step 0: confirm reservation and persist the saga (runs inside the idempotency transaction)
 
-    async def start(self, conn: asyncpg.Connection, body: dict) -> idempotency.Result:
+    async def start(self, conn: asyncpg.Connection, body: dict, user_id: uuid.UUID | None = None) -> idempotency.Result:
         ship = body.get("ship_to") or {"x": 0.0, "y": 0.0}
         if body.get("reservation_id"):
             rid = uuid.UUID(body["reservation_id"])
+            # Only the user who made the reservation can check it out; anyone else sees 404.
             ok = await conn.fetchval(
                 """UPDATE reservations SET status = 'CHECKED_OUT'
-                   WHERE id = $1 AND status = 'ACTIVE' AND expires_at > now() RETURNING 1""",
-                rid,
+                   WHERE id = $1 AND status = 'ACTIVE' AND expires_at > now()
+                     AND user_id IS NOT DISTINCT FROM $2 RETURNING 1""",
+                rid, user_id,
             )
             if not ok:
-                status = await conn.fetchval("SELECT status FROM reservations WHERE id = $1", rid)
+                status = await conn.fetchval(
+                    "SELECT status FROM reservations WHERE id = $1 AND user_id IS NOT DISTINCT FROM $2", rid, user_id
+                )
                 if status is None:
                     raise NotFound("reservation not found")
                 raise ReservationNotActive(f"reservation is {status}", reservation_status=status)
         else:
             # Checkout without a prior reservation: reserve and check out in one step.
             norm = reservations.normalise_lines(body["lines"])
-            await reservations.hold(conn, norm)
             rid = uuid.uuid4()
             await conn.execute(
-                "INSERT INTO reservations (id, status, expires_at) VALUES ($1, 'CHECKED_OUT', now())", rid
+                "INSERT INTO reservations (id, status, expires_at, user_id) VALUES ($1, 'CHECKED_OUT', now(), $2)",
+                rid, user_id,
             )
+            await reservations.hold(conn, rid, norm)
             await conn.executemany(
                 "INSERT INTO reservation_lines (reservation_id, sku, qty) VALUES ($1, $2, $3)",
                 [(rid, s, q) for s, q in norm],
             )
         amount = await conn.fetchval(
-            """SELECT sum(l.qty * s.price)::bigint FROM reservation_lines l JOIN sku_stock s USING (sku)
+            """SELECT sum(l.qty * s.price)::bigint FROM reservation_lines l JOIN sku_catalog s USING (sku)
                WHERE l.reservation_id = $1""",
             rid,
         )
         oid = uuid.uuid4()
         await conn.execute(
             """INSERT INTO orders (id, reservation_id, state, payment_key, amount, ship_x, ship_y,
-                                   lease_owner, lease_until)
-               VALUES ($1, $2, 'PAYMENT_PENDING', $3, $4, $5, $6, $7, now() + make_interval(secs => $8))""",
-            oid, rid, str(oid), amount, float(ship["x"]), float(ship["y"]), self.me, float(self.lease_s),
+                                   lease_owner, lease_until, user_id)
+               VALUES ($1, $2, 'PAYMENT_PENDING', $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9)""",
+            oid, rid, str(oid), amount, float(ship["x"]), float(ship["y"]), self.me, float(self.lease_s), user_id,
         )
         await self._log(conn, oid, None, "PAYMENT_PENDING")
         return idempotency.Result(202, {}, pending_order_id=oid)
@@ -202,7 +212,7 @@ class Saga:
         try:
             await self._allocate_tx(oid)
         except allocation.Infeasible as e:
-            # Cannot happen while sku_stock.sellable == sum of node sellable (the pool guarantees a cover
+            # Cannot happen while a SKU's sellable == sum of node sellable (the pool guarantees a cover
             # exists), but if node stock was changed underneath us: refund, then release.
             o = await self._load(oid)
             if await self.payments.refund(o["payment_key"]):
@@ -241,10 +251,7 @@ class Saga:
                     "INSERT INTO order_allocations (order_id, sku, node_id, qty) VALUES ($1, $2, $3, $4)",
                     oid, sku, node, qty,
                 )
-            for sku, qty in lines:
-                await conn.execute(
-                    "UPDATE sku_stock SET reserved = reserved - $2, sold = sold + $2 WHERE sku = $1", sku, qty
-                )
+            await stock.sell_all(conn, rid)  # reserved -> sold on exactly the shards the hold took
             await self._cas(oid, "PAID", "CONFIRMED", conn=conn, release_lease=True,
                             explanation=plan.as_dict(), detail=f"{plan.shipments} shipment(s)")
             await idempotency.complete(conn, oid, 201, await self._view(conn, oid))
@@ -291,13 +298,22 @@ class Saga:
         if o is None:
             raise NotFound("order not found")
         allocs = await conn.fetch(
-            "SELECT sku, node_id, qty FROM order_allocations WHERE order_id = $1 ORDER BY sku, node_id", oid
+            """SELECT a.sku, a.node_id, n.name AS node_name, a.qty FROM order_allocations a
+               JOIN nodes n ON n.id = a.node_id WHERE a.order_id = $1 ORDER BY a.node_id, a.sku""",
+            oid,
+        )
+        items = await conn.fetch(
+            """SELECT l.sku, coalesce(s.name, l.sku) AS name, l.qty, s.price
+               FROM reservation_lines l JOIN sku_catalog s ON s.sku = l.sku
+               WHERE l.reservation_id = $1 ORDER BY l.sku""",
+            o["reservation_id"],
         )
         return {
             "order_id": str(o["id"]),
             "reservation_id": str(o["reservation_id"]),
             "status": o["state"],
             "amount": o["amount"],
+            "items": [dict(i) for i in items],
             "allocations": [dict(a) for a in allocs],
             "shipments": len({a["node_id"] for a in allocs}),
             "failure": o["failure"],

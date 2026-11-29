@@ -15,9 +15,15 @@ async def test_hold_then_expire_returns_stock(pool):
     s = await stock_row(pool, "A")
     assert s["reserved"] == 3 and s["sellable"] - s["reserved"] - s["sold"] == 18  # 10+10+1 sellable
 
-    await asyncio.sleep(1.2)
+    # Expiry is judged by the database clock, not ours, so poll (bounded) instead of one fixed sleep.
+    swept = 0
     async with pool.acquire() as conn:
-        assert await reservations.sweep_expired(conn) == 1
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            swept += await reservations.sweep_expired(conn)
+            if swept:
+                break
+        assert swept == 1
         assert (await reservations.get(conn, uuid.UUID(r["reservation_id"])))["status"] == "EXPIRED"
     assert (await stock_row(pool, "A"))["reserved"] == 0
 

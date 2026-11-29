@@ -147,15 +147,33 @@ def explain(plan: Plan, greedy_plan: Plan, lines, node_xy, avail, ship_to) -> di
         ships = [{"sku": s, "qty": q} for s, nn, q in plan.assignments if nn == n]
         nodes.append({"node_id": n, "distance_km": round(dist[n], 3), "ships": ships,
                       "reason": f"covers {len(ships)} of {len(lines)} line(s)"})
+    # Locations that could ship the whole order on their own, nearest first.
+    full = sorted((n for n in node_xy if all(avail.get((s, n), 0) >= q for s, q in lines)),
+                  key=lambda n: (dist[n], n))
     rejected = []
     for n in sorted(node_xy, key=lambda n: (dist[n], n)):
         if n in chosen or dist[n] >= far:
             continue
         has = sorted(s for s in needed if avail.get((s, n), 0) > 0)
         if has:
-            rejected.append({"node_id": n, "distance_km": round(dist[n], 3), "has": has,
-                             "reason": "closer, but no cover using it has fewer shipments, or as few with less total distance"})
-    return {"nodes": nodes, "rejected_closer_nodes": rejected,
+            missing = sorted(needed - {s for s in has if avail[(s, n)] >= dict(lines)[s]})
+            why = (f"closer, but does not have enough {', '.join(missing)}, so using it means an extra shipment"
+                   if missing else "closer, but no plan using it has fewer shipments or less distance")
+            rejected.append({"node_id": n, "distance_km": round(dist[n], 3), "has": has, "reason": why})
+    if plan.shipments == 1 and full:
+        n = next(iter(chosen))
+        if len(full) == 1:
+            summary = f"{n} is the only location that has enough of every item, so the whole order ships from it."
+        else:
+            others = ", ".join(f"{m} ({round(dist[m], 1)} km)" for m in full if m != n)
+            summary = (f"{len(full)} locations have enough of every item; {n} is the nearest "
+                       f"({round(dist[n], 1)} km), ahead of {others}.")
+    else:
+        summary = (f"No single location has enough of everything, so the order is split into {plan.shipments} shipments: "
+                   f"the fewest possible, then the shortest total distance.")
+    return {"summary": summary, "single_location_candidates": [
+                {"node_id": m, "distance_km": round(dist[m], 3)} for m in full],
+            "nodes": nodes, "rejected_closer_nodes": rejected,
             "vs_greedy": {"greedy_shipments": greedy_plan.shipments, "chosen_shipments": plan.shipments,
                           "greedy_distance_km": round(greedy_plan.distance, 3),
                           "chosen_distance_km": round(plan.distance, 3)}}
